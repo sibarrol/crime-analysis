@@ -1,0 +1,188 @@
+---
+title: "UChicagoCodeSample"
+author: "sibarrol"
+date: "2026-03-30"
+output: html_document
+---
+
+# Analyzing Chicago Public Schools Progress Report SY1112 with Chicago Crime Data 2011-2012
+
+Data sources:
+
+-   [CPS Data](https://data.cityofchicago.org/Education/Chicago-Public-Schools-Progress-Report-Cards-2011-/9xs2-f89t/about_data)
+
+-   [Crime Data (filtered from Aug. 2011 to Jun. 2012)](https://data.cityofchicago.org/Public-Safety/Crimes-2001-to-Present/ijzp-q8t2/about_data)
+
+-   [Chicago shapefile](https://hub.arcgis.com/datasets/15609f8f4e0d42e79711cf33020caf2f_0/about)
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+# loading libraries
+library(tidyverse)
+library(dplyr)
+library(ggplot2)
+library(sf)
+library(viridis)
+library(nnet)
+```
+
+```{r}
+# loading datasets
+school_data <- read.csv("cps_progress_report_2011_2012.csv")
+crime_data <- read.csv("crimes_2011_2012.csv")
+```
+
+Then, I referenced [this](https://library.virginia.edu/data/articles/spatial-r-using-sf-package) UVA article on how to use the sf package to use the longitude and latitude provided in the datasets to pinpoint school and crime locations. I also used sf to create a 500 foot buffer around each school, so I could count how many total crimes and violent crimes (assault/battery) had occurred near each school.
+
+```{r}
+school_sf <- st_as_sf(school_data, coords = c("Longitude", "Latitude"), crs = 4326) |>
+  st_transform(3435) # East Illinois coordinate reference system
+
+total_crime_sf <- crime_data |>
+  # Filtering out crimes with missing values
+  filter(!is.na(Longitude) & !is.na(Latitude)) |>
+  st_as_sf(coords = c("Longitude", "Latitude"), crs = 4326) |>
+  st_transform(3435)
+
+violent_crime <- crime_data |>
+    # Filtering to include violent crime
+    filter(Primary.Type == "ASSAULT" | Primary.Type == "BATTERY")
+
+violent_crime_sf <- violent_crime |>
+  # Filtering out crimes with missing values
+  filter(!is.na(Longitude) & !is.na(Latitude)) |>
+  st_as_sf(coords = c("Longitude", "Latitude"), crs = 4326) |>
+  st_transform(3435)
+  
+# Creating a buffer zone 500 ft outside of each school
+school_buffers <- st_buffer(school_sf, dist = 500)
+
+# Seeing what crimes intersect with a school buffer
+school_sf$total_crime_count <- st_intersects(school_buffers, total_crime_sf) |>
+  lengths()
+
+# Seeing what violent crimes intersect with a school buffer
+school_sf$violent_crime_count <- st_intersects(school_buffers, violent_crime_sf) |>
+  lengths()
+```
+
+```{r}
+# Creating new column for policy performance: character "Level 1" --> numeric 1
+school_sf <- school_sf |>
+  filter(!CPS.Performance.Policy.Level %in% c("Not Enough Data", "NDA")) |>
+  mutate(
+    policy_performance = case_when(
+      CPS.Performance.Policy.Level == "Level 1" ~ 1,
+      CPS.Performance.Policy.Level == "Level 2" ~ 2,
+      CPS.Performance.Policy.Level == "Level 3"  ~ 3,
+    )
+  )
+```
+
+```{r}
+# Loading Chicago shapefile to have a base to put school coordinates on
+chicago <- st_read("Chicago_City_Limits.geojson")
+chicago.crs <- st_transform(chicago, crs = 3435)
+```
+
+```{r}
+# Plot of school locations
+ggplot() +
+  geom_sf(data = chicago.crs) +
+  geom_sf(data = school_sf, size = 0.5) +
+  labs(title = "School locations") + 
+  theme_bw()
+```
+
+```{r}
+# Plot of school locations, colored by level
+ggplot() +
+  geom_sf(data = chicago.crs) +
+  geom_sf(data = school_sf, aes(color = Elementary..Middle..or.High.School), size = 0.5) +
+  labs(title = "School locations, colored by level") + 
+  theme_bw()
+```
+
+```{r}
+# Plot of school locations colored by crime count
+ggplot() +
+  geom_sf(data = chicago.crs) +
+  geom_sf(data = school_sf, aes(color = total_crime_count), size = 0.5) +
+  scale_color_viridis(option = "plasma", begin = 0, end = 1, direction = 1) +
+  labs(title = "School locations, colored by crime count") + 
+  theme_bw()
+```
+
+```{r}
+# Plot of school locations, colored by violent crime count
+ggplot() +
+  geom_sf(data = chicago.crs) +
+  geom_sf(data = school_sf, aes(color = violent_crime_count), size = 0.5) +
+  scale_color_viridis(option = "plasma", begin = 0, end = 1, direction = 1) +
+  labs(title = "School locations, colored by violent crime count") + 
+  theme_bw()
+```
+
+```{r}
+# Plot of school locations, colored by safety score
+ggplot() +
+  geom_sf(data = chicago.crs) +
+  geom_sf(data = school_sf, aes(color = Safety.Score), size = 0.5) +
+  scale_color_viridis(option = "plasma", begin = 0, end = 1, direction = 1) +
+  labs(title = "School locations, colored by safety score") + 
+  theme_bw()
+```
+
+```{r}
+# Schools colored by policy performance
+ggplot() +
+  geom_sf(data = chicago.crs) +
+  geom_sf(data = school_sf, aes(color = policy_performance), size = 0.5) +
+  scale_color_viridis(option = "plasma", begin = 0, end = 1, direction = 1) +
+  labs(title = "School locations, colored by policy performance") + 
+  theme_bw()
+```
+
+Based on these plots, I noticed that some pockets of total and violent crime also coincided with schools with Level 3 policy performance, which is associated with lower performing schools.
+
+Looking at these trends, I want to see the effects that various variables might have on policy performance/quality of schools. First I assess each individual variables' effect on policy performance, and then I will look at a model with the highest performing variables combined.
+
+```{r}
+mod <- multinom(policy_performance ~ violent_crime_count, data = school_sf)
+summary(mod)
+```
+
+```{r}
+mod2 <- multinom(policy_performance ~ total_crime_count, data = school_sf)
+summary(mod2)
+```
+
+Violent crime has a lower AIC value, and would be more valuable to add to the multiple linear regression model.
+
+```{r}
+mod3 <- multinom(policy_performance ~ Safety.Score, data = school_sf)
+summary(mod3)
+```
+
+Safety Score has the lower AIC value. Safety Score is rated on a scale from 1 to 99 based on students' perceived level of safety.
+
+```{r}
+mod4 <- multinom(policy_performance ~ Environment.Score, data = school_sf)
+summary(mod4)
+```
+
+Environment Score has a moderate AIC value. Environmental Score is also rated on a scale of 1 to 99, and is based on how supportive the students perceive their learning environment to be.
+
+```{r}
+mod4 <- multinom(policy_performance ~ violent_crime_count + Safety.Score + Environment.Score, data = school_sf)
+summary(mod4)
+```
+
+The final model's AIC value of 807 is lower compared to the AIC values of each individual variable, showing that the combined variables of violent crime count, safety score, and environment score can predict the policy performance score.
+
+We can see that violent crime score has a positive association, while safety and environmental scores have a negative association. This means that as students perceive a safer and more supportive environment, the policy score is more likely to go towards Level 1, which is the marker of a higher performing school. Conversely, as violent crimes increase, the policy score is more likely to go towards Level 3, a marker of a lower performing school.
+
+If I were to delve further into the data, I would incorporate demographics for each school to look at how the makeup of each school affects policy performance levels.
